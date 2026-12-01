@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import json
 import os
 from dataclasses import dataclass, field
 
@@ -27,7 +28,8 @@ REPORT_DIR = BASE_DIR / "reports"
 
 # settings 键名
 K_ENABLED = "daily_report_enabled"
-K_TIME = "daily_report_time"
+K_TIME = "daily_report_time"              # 旧版：单个执行时间（保留用于兼容）
+K_TIMES = "daily_report_times"            # 新版：多个执行时间，逗号分隔
 K_WEEKDAY_ONLY = "daily_report_weekday_only"
 # 推送方式：app = 自建应用机器人(app_id+app_secret+receive_id) / webhook = 自定义机器人
 K_MODE = "feishu_mode"
@@ -43,6 +45,12 @@ K_INCLUDE_ALERT = "daily_report_include_alert"
 K_SAVE_LOCAL = "daily_report_save_local"
 K_CATCHUP = "daily_report_catchup"
 K_LAST_RUN = "daily_report_last_run"
+K_LAST_SLOT = "daily_report_last_slot"    # 新版：最后一次执行的时段（YYYY-MM-DD HH:MM）
+# v0.11.3：日报方案（profile）与执行时段（slot），均为 JSON 数组
+K_PROFILES = "daily_report_profiles"
+K_SLOTS = "daily_report_slots"
+
+DEFAULT_PROFILE_ID = "default"
 
 
 def _as_bool(v, default=False):
@@ -64,7 +72,8 @@ class DailyReportConfig:
     """
 
     enabled: bool = False
-    hhmm: str = "15:30"
+    hhmm: str = "15:30"          # 主时段（兼容旧版单时间配置）
+    times: list = field(default_factory=list)   # v0.11.2：多个执行时段
     weekday_only: bool = True
     mode: str = "app"
     webhook: str = ""
@@ -79,6 +88,9 @@ class DailyReportConfig:
     save_local: bool = True
     catchup: bool = False
     last_run: str = ""
+    last_slot: str = ""          # v0.11.2：最后一次执行的时段（YYYY-MM-DD HH:MM）
+    profiles: list = field(default_factory=list)   # v0.11.3：日报方案库
+    slots: list = field(default_factory=list)      # v0.11.3：执行时段（引用方案）
 
     # ---------------- 读写 ----------------
     @classmethod
@@ -98,9 +110,51 @@ class DailyReportConfig:
             # 老配置没有 feishu_mode：填了 webhook 就走自定义机器人
             mode = "webhook" if webhook else "app"
 
+        # 多时段：优先新键；没有则回退旧键的单时间
+        times = normalize_times(parse_times(g(K_TIMES, "")))
+        if not times:
+            times = [normalize_hhmm(g(K_TIME, "15:30")) or "15:30"]
+
+        # ---- 方案库：没有则用旧全局字段生成一个「默认方案」 ----
+        profiles = [normalize_profile(p) for p in _load_json_list(g(K_PROFILES, ""))]
+        if not profiles:
+            profiles = [default_profile(
+                max_per_strategy=max(1, gi(K_MAX_PER, 10)),
+                save_local=int(_as_bool(g(K_SAVE_LOCAL), True)),
+                modules={"breadth": 1, "layer1": 1, "layer2": 1,
+                         "watch": int(_as_bool(g(K_INCLUDE_WATCH), True)),
+                         "alert": int(_as_bool(g(K_INCLUDE_ALERT), True)),
+                         "board": 1})]
+
+        profile_ids = {p["id"] for p in profiles}
+        # ---- 时段：没有则把旧 times 迁成全部启用、指向首个方案 ----
+        slots = []
+        for raw in _load_json_list(g(K_SLOTS, "")):
+            s = normalize_slot(raw)
+            if s:
+                if s["profile_id"] not in profile_ids:
+                    s["profile_id"] = profiles[0]["id"]
+                slots.append(s)
+        if not slots:
+            slots = [{"time": t, "enabled": 1, "profile_id": profiles[0]["id"]}
+                     for t in times]
+        # 同一时间只保留一条（避免手改 JSON 后重复触发）
+        uniq, seen_t = [], set()
+        for s in sorted(slots, key=lambda x: x["time"]):
+            if s["time"] in seen_t:
+                continue
+            seen_t.add(s["time"])
+            uniq.append(s)
+        slots = uniq
+
+        # 兼容字段：取首个时段的方案，让老调用方（include_watch 等）仍有值
+        first_pid = slots[0]["profile_id"] if slots else profiles[0]["id"]
+        first = next((p for p in profiles if p["id"] == first_pid), profiles[0])
+
         return cls(
             enabled=_as_bool(g(K_ENABLED), False),
-            hhmm=(g(K_TIME, "15:30") or "15:30").strip(),
+            hhmm=times[0],
+            times=times,
             weekday_only=_as_bool(g(K_WEEKDAY_ONLY), True),
             mode=mode if mode in ("app", "webhook") else "app",
             webhook=webhook,
@@ -109,13 +163,55 @@ class DailyReportConfig:
             app_secret=(g(K_APP_SECRET, "") or "").strip(),
             receive_id=(g(K_RECEIVE_ID, "") or "").strip(),
             receive_id_type=(g(K_RECEIVE_ID_TYPE, "chat_id") or "chat_id").strip(),
-            max_per_strategy=max(1, gi(K_MAX_PER, 10)),
-            include_watch=_as_bool(g(K_INCLUDE_WATCH), True),
-            include_alert=_as_bool(g(K_INCLUDE_ALERT), True),
-            save_local=_as_bool(g(K_SAVE_LOCAL), True),
+            max_per_strategy=first["max_per_strategy"],
+            include_watch=bool(first["modules"]["watch"]),
+            include_alert=bool(first["modules"]["alert"]),
+            save_local=bool(first["save_local"]),
             catchup=_as_bool(g(K_CATCHUP), False),
             last_run=(g(K_LAST_RUN, "") or "").strip(),
+            last_slot=(g(K_LAST_SLOT, "") or "").strip(),
+            profiles=profiles,
+            slots=slots,
         )
+
+    def daily_slots(self):
+        """标准化后的时段列表；slot 为空时由旧 times/hhmm 生成。"""
+        slots = [normalize_slot(s) for s in (self.slots or [])]
+        slots = [s for s in slots if s]
+        if slots:
+            return slots
+        base = normalize_times(self.times) or normalize_times([self.hhmm]) or ["15:30"]
+        return [{"time": t, "enabled": 1, "profile_id": DEFAULT_PROFILE_ID}
+                for t in base]
+
+    def effective_times(self):
+        """实际生效的执行时段 = 启用中的时段；全部停用时返回空列表。"""
+        return sorted({s["time"] for s in self.daily_slots() if s["enabled"]})
+
+    def profile_for(self, slot_time=None):
+        """取某个时段绑定的方案；找不到时回退到默认方案。"""
+        profiles = [normalize_profile(p) for p in (self.profiles or [])]
+        if not profiles:
+            return default_profile()
+        slots = self.daily_slots()
+        pid = None
+        if slot_time:
+            for s in slots:
+                if s["time"] == slot_time:
+                    pid = s["profile_id"]
+                    break
+        if pid is None and slots:
+            pid = slots[0]["profile_id"]
+        for p in profiles:
+            if p["id"] == pid:
+                return p
+        return profiles[0]
+
+    def profile_by_id(self, pid):
+        for p in (self.profiles or []):
+            if p.get("id") == pid:
+                return normalize_profile(p)
+        return None
 
     def credentials(self):
         """给 feishu.send_message 用的凭证字典。"""
@@ -131,7 +227,22 @@ class DailyReportConfig:
 
     def save(self, db):
         db.set_setting(K_ENABLED, "1" if self.enabled else "0")
-        db.set_setting(K_TIME, self.hhmm)
+        times = self.effective_times()
+        db.set_setting(K_TIME, times[0] if times else self.hhmm)   # 旧键兼容
+        db.set_setting(K_TIMES, ",".join(times))
+        # 方案库与时段（JSON）
+        # 没有显式方案时，用当前全局字段生成一个默认方案，保证旧行为不丢
+        profiles = self.profiles or [default_profile(
+            max_per_strategy=self.max_per_strategy,
+            save_local=int(self.save_local),
+            modules={"breadth": 1, "layer1": 1, "layer2": 1,
+                     "watch": int(self.include_watch),
+                     "alert": int(self.include_alert), "board": 1})]
+        slots = self.slots or [
+            {"time": t, "enabled": 1, "profile_id": profiles[0]["id"]}
+            for t in (normalize_times(self.times) or [self.hhmm])]
+        db.set_setting(K_PROFILES, json.dumps(profiles, ensure_ascii=False))
+        db.set_setting(K_SLOTS, json.dumps(slots, ensure_ascii=False))
         db.set_setting(K_WEEKDAY_ONLY, "1" if self.weekday_only else "0")
         db.set_setting(K_MODE, self.mode)
         db.set_setting(K_WEBHOOK, self.webhook.strip())
@@ -146,10 +257,15 @@ class DailyReportConfig:
         db.set_setting(K_SAVE_LOCAL, "1" if self.save_local else "0")
         db.set_setting(K_CATCHUP, "1" if self.catchup else "0")
         db.set_setting(K_LAST_RUN, self.last_run)
+        db.set_setting(K_LAST_SLOT, self.last_slot)
 
-    def mark_ran(self, db, day=None):
+    def mark_ran(self, db, day=None, slot=None):
+        """记录已执行：day 为日期，slot 为具体时段 'HH:MM'（多时段时必填）。"""
         self.last_run = day or datetime.date.today().isoformat()
+        if slot:
+            self.last_slot = f"{self.last_run} {slot}"
         db.set_setting(K_LAST_RUN, self.last_run)
+        db.set_setting(K_LAST_SLOT, self.last_slot)
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +281,109 @@ def parse_hhmm(text, default=(15, 30)):
     except (ValueError, AttributeError):
         pass
     return default
+
+
+def normalize_hhmm(text):
+    """把单个时间规整成 'HH:MM'；非法返回空串（用于过滤脏配置）。"""
+    try:
+        hh, mm = str(text).strip().split(":")[:2]
+        h, m = int(hh), int(mm)
+    except (ValueError, AttributeError):
+        return ""
+    if 0 <= h <= 23 and 0 <= m <= 59:
+        return f"{h:02d}:{m:02d}"
+    return ""
+
+
+def parse_times(text):
+    """把 '09:30,14:50' 拆成列表；兼容中文逗号与空格分隔。"""
+    if not text:
+        return []
+    raw = str(text).replace("，", ",").replace(" ", ",")
+    return [x for x in raw.split(",") if x.strip()]
+
+
+def normalize_times(items):
+    """时间列表清洗：去非法、去重、按时间升序。全非法时返回空列表。"""
+    out = {normalize_hhmm(x) for x in (items or [])}
+    return sorted(t for t in out if t)
+
+
+# ---------------------------------------------------------------------------
+#  日报方案 / 执行时段（v0.11.3）
+# ---------------------------------------------------------------------------
+def _load_json_list(text):
+    """settings 里的 JSON 数组解析；脏数据返回空列表，不影响主流程。"""
+    try:
+        val = json.loads(text or "[]")
+        return val if isinstance(val, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def default_profile(name="默认方案", **overrides):
+    """新建方案的默认值：内容全开、AI 开启、跟随全局推送。"""
+    p = {
+        "id": DEFAULT_PROFILE_ID,
+        "name": name,
+        "note": "",
+        "strategy_ids": [],          # 空 = 全部启用策略
+        "modules": {"breadth": 1, "layer1": 1, "layer2": 1,
+                    "watch": 1, "alert": 1, "board": 1},
+        "max_per_strategy": 10,
+        "ai_enabled": 1,
+        "ai_extra": "",
+        "save_local": 1,
+        "push_target": "",           # 空 = 用全局接收方
+    }
+    p.update(overrides)
+    return p
+
+
+def normalize_profile(raw):
+    """把库里的方案补齐成完整结构，缺失字段用默认值。"""
+    base = default_profile()
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    out.update({k: v for k, v in raw.items() if k in base})
+    out["id"] = str(out.get("id") or "").strip() or DEFAULT_PROFILE_ID
+    out["name"] = str(out.get("name") or "").strip() or "未命名方案"
+    out["note"] = str(out.get("note") or "")
+    mods = dict(base["modules"])
+    if isinstance(raw.get("modules"), dict):
+        for k, v in raw["modules"].items():
+            if k in mods:
+                mods[k] = int(bool(v))
+    out["modules"] = mods
+    try:
+        out["max_per_strategy"] = max(1, int(out.get("max_per_strategy") or 10))
+    except (TypeError, ValueError):
+        out["max_per_strategy"] = 10
+    ids = []
+    for x in (raw.get("strategy_ids") or []):
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    out["strategy_ids"] = ids
+    out["ai_enabled"] = int(bool(out.get("ai_enabled")))
+    out["save_local"] = int(bool(out.get("save_local")))
+    out["ai_extra"] = str(out.get("ai_extra") or "")
+    out["push_target"] = str(out.get("push_target") or "").strip()
+    return out
+
+
+def normalize_slot(raw):
+    """时段结构：{time, enabled, profile_id}；时间非法返回 None。"""
+    if not isinstance(raw, dict):
+        return None
+    t = normalize_hhmm(raw.get("time"))
+    if not t:
+        return None
+    return {"time": t,
+            "enabled": int(bool(raw.get("enabled", 1))),
+            "profile_id": str(raw.get("profile_id") or DEFAULT_PROFILE_ID)}
 
 
 # 探测「今天有没有日K」用的代表性标的（流动性最好、几乎不会停牌）
@@ -220,27 +439,48 @@ def resolve_scan_date(db, probe=None, today=None):
 
 
 def should_fire(cfg: DailyReportConfig, now=None, grace_minutes=120):
-    """判断此刻是否该触发定时任务，返回 (bool, 原因)。
+    """判断此刻是否该触发定时任务，返回 (bool, 原因, 时段)。
 
-    ``grace_minutes``：到点后允许的迟到窗口。程序在设定时间之后才启动时，
-    窗口内仍会自动执行；超过窗口需勾选「启动时补跑」才会当天补执行。
+    第三个返回值是该次触发对应的时段 ``'HH:MM'``（未触发时为空串），
+    调用方执行成功后用 ``mark_ran(db, day, slot)`` 记录，避免同一时段重复推送。
+
+    多时段规则（v0.11.2）：
+        - 只看「已经到点的最晚一个时段」，一天内每个时段各触发一次；
+        - 例如时段 09:30 / 14:50，15:00 启动时只补 14:50，不会把 09:30 也跑一遍；
+        - ``grace_minutes``：到点后允许的迟到窗口，超过需勾选「启动时补跑」。
     """
     now = now or datetime.datetime.now()
     if not cfg.enabled:
-        return False, "未启用定时扫描"
+        return False, "未启用定时扫描", ""
     if cfg.weekday_only and now.weekday() >= 5:
-        return False, "周末不执行"
-    if cfg.last_run == now.date().isoformat():
-        return False, "今天已经执行过"
-    hh, mm = parse_hhmm(cfg.hhmm)
-    due = datetime.datetime.combine(now.date(), datetime.time(hh, mm))
-    if now < due:
-        return False, f"未到设定时间 {cfg.hhmm}"
-    late_min = (now - due).total_seconds() / 60.0
+        return False, "周末不执行", ""
+
+    today = now.date().isoformat()
+    # 兼容旧版：只记了日期没有时段，视为当天所有时段都已完成
+    if cfg.last_run == today and not (cfg.last_slot or "").startswith(today):
+        return False, "今天已经执行过", ""
+
+    slots = cfg.effective_times()
+    if not slots:
+        return False, "没有启用的执行时段", ""
+    due = []
+    for hm in slots:
+        hh, mm = parse_hhmm(hm)
+        dt = datetime.datetime.combine(now.date(), datetime.time(hh, mm))
+        if now >= dt:
+            due.append((dt, hm, (now - dt).total_seconds() / 60.0))
+
+    if not due:
+        return False, f"未到设定时间 {slots[0]}（今日共 {len(slots)} 个时段）", ""
+
+    dt, hm, late_min = due[-1]          # 只取最晚的已到点时段
+    if (cfg.last_slot or "").strip() == f"{today} {hm}":
+        return False, f"今天 {hm} 时段已执行", ""
     if not cfg.catchup and late_min > grace_minutes:
         return False, (f"已过设定时间 {late_min:.0f} 分钟（超过 {grace_minutes} 分钟宽限），"
-                       f"如需当天补执行请勾选「启动时补跑」")
-    return True, "到点执行" if late_min < 1 else f"补执行（迟到 {late_min:.0f} 分钟）"
+                       f"如需当天补执行请勾选「启动时补跑」"), ""
+    reason = f"到点执行 {hm}" if late_min < 1 else f"补执行 {hm}（迟到 {late_min:.0f} 分钟）"
+    return True, reason, hm
 
 
 # ---------------------------------------------------------------------------
@@ -281,8 +521,15 @@ def _latest_sessions(rows):
 
 
 def build_daily_report(db, day=None, max_per_strategy=10,
-                       include_watch=True, include_alert=True):
+                       include_watch=True, include_alert=True,
+                       strategy_ids=None, include_layer1=True,
+                       include_layer2=True, include_breadth=True):
     """汇总某一天的全部扫描结果。
+
+    v0.11.3：支持按「日报方案」裁剪内容——
+        strategy_ids      只保留这些策略的命中（None/空 = 全部）
+        include_layer1/2  是否输出一层/二层
+        include_breadth   是否统计市场宽度
 
     返回 dict：
         day / title / markdown / feishu_lines / stats / sections
@@ -293,10 +540,19 @@ def build_daily_report(db, day=None, max_per_strategy=10,
     rows = db.list_scan_history(day=day, limit=20000)
     rows = _latest_sessions(rows)
 
+    # 按方案限定的策略范围过滤（方案里存的是 strategy_id）
+    if strategy_ids:
+        wanted = {int(x) for x in strategy_ids}
+        rows = [r for r in rows if int(r.get("strategy_id") or 0) in wanted]
+
     # ---- 分组：一层 / 二层 ----
     groups = {}
     for r in rows:
         layer = int(r.get("layer") or 1)
+        if layer == 1 and not include_layer1:
+            continue
+        if layer == 2 and not include_layer2:
+            continue
         name = r.get("strategy_name") or "未命名策略"
         groups.setdefault((layer, name), []).append(r)
 
@@ -314,10 +570,11 @@ def build_daily_report(db, day=None, max_per_strategy=10,
 
     # ---- 市场宽度（可选，失败不影响主流程）----
     breadth = None
-    try:
-        breadth = db.get_market_breadth(day)
-    except Exception as e:  # noqa: BLE001
-        log.debug("市场宽度统计失败: %s", e)
+    if include_breadth:
+        try:
+            breadth = db.get_market_breadth(day)
+        except Exception as e:  # noqa: BLE001
+            log.debug("市场宽度统计失败: %s", e)
 
     # ---- 观察池 / 提醒 ----
     watch_new = []

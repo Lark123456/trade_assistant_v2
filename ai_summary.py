@@ -178,7 +178,7 @@ SYSTEM_PROMPT = """你是一名 A 股短线交易助手，负责为用户写「�
 # ---------------------------------------------------------------------------
 #  数据摘要（role=user 的内容来源）
 # ---------------------------------------------------------------------------
-def build_brief(rep, max_per_strategy=8, breadth=None, db=None):
+def build_brief(rep, max_per_strategy=8, breadth=None, db=None, include_dist=True):
     """把日报结果压成上下文文本。
 
     这是一个薄封装，真正的装配逻辑在 ai_context.build_context：
@@ -189,7 +189,8 @@ def build_brief(rep, max_per_strategy=8, breadth=None, db=None):
     """
     from ai_context import build_context
     return build_context(db, rep, max_per_strategy=max_per_strategy,
-                         breadth=breadth, max_chars=MAX_BRIEF_CHARS)
+                         breadth=breadth, max_chars=MAX_BRIEF_CHARS,
+                         include_dist=include_dist)
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +304,8 @@ def _tidy(text):
     return "\n".join(out)
 
 
-def summarize(rep, cfg, max_per_strategy=8, breadth=None, db=None):
+def summarize(rep, cfg, max_per_strategy=8, breadth=None, db=None,
+              include_dist=True):
     """生成 AI 点评。返回 (ok, 文本或错误说明, 附加信息)。
 
     组装两条消息：
@@ -316,12 +318,13 @@ def summarize(rep, cfg, max_per_strategy=8, breadth=None, db=None):
         max_per_strategy  每个策略列几只明细
         breadth           市场宽度（可选）
         db                传了才装配策略卡与板块档案；不传退化为旧格式
+        include_dist      是否在上下文里输出「行业分布」（方案里关掉板块模块时传 False）
 
     注意：本函数不抛异常（调用方仍可 try），失败一律通过返回值表达，
     保证日报主流程不会因为 AI 挂掉而中断。
     """
     brief = build_brief(rep, max_per_strategy=max_per_strategy,
-                        breadth=breadth, db=db)
+                        breadth=breadth, db=db, include_dist=include_dist)
     system = SYSTEM_PROMPT
     if cfg.extra_prompt:
         # 用户附加要求放在系统提示末尾，优先级高于通用写作要求

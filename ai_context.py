@@ -352,7 +352,8 @@ def _overlaps(sections, limit=10):
 # ---------------------------------------------------------------------------
 #  总装：把所有部分拼成最终发给模型的 user 消息
 # ---------------------------------------------------------------------------
-def build_context(db, rep, max_per_strategy=8, breadth=None, max_chars=5000):
+def build_context(db, rep, max_per_strategy=8, breadth=None, max_chars=5000,
+                  include_dist=True):
     """把 build_daily_report 的结果装配成上下文文本。
 
     参数：
@@ -361,6 +362,7 @@ def build_context(db, rep, max_per_strategy=8, breadth=None, max_chars=5000):
         max_per_strategy  每个策略最多列几只明细（超出只影响明细，行业分布仍按全量统计）
         breadth           市场宽度 dict（可选，来自 db.get_market_breadth）
         max_chars         总字数上限，超出在尾部截断
+        include_dist      是否输出「行业分布」（方案里关掉板块模块时传 False）
 
     返回：
         纯文本，直接作为 messages[1]["content"] 的主体。
@@ -421,7 +423,7 @@ def build_context(db, rep, max_per_strategy=8, breadth=None, max_chars=5000):
                             if count > max_per_strategy else ""))
 
             # 一层命中多，补一行行业分布；少于 5 只时样本太小，不输出
-            if layer == 1 and db is not None and count >= 5:
+            if layer == 1 and db is not None and count >= 5 and include_dist:
                 codes = [r.get("code") for r in (s.get("rows") or [])
                          if r.get("code")]
                 try:

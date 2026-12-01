@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""选股模块（v0.8.9 大改：拆分三子页；v0.10.0 新增「自动日报」子页）。
+"""选股模块（v0.8.9 大改：拆分三子页；v0.10.0 新增「AI日报」子页）。
 
 架构：
     - 顶部工具条（运行按钮 / 停止 / 自动扫描 / 间隔 / 候选数 / 信号日期 / 当日总结）
@@ -8,13 +8,13 @@
         ① 本次一层（◆ 本次扫描 · 一层粗筛命中）
         ② 本次二层（◆ 本次扫描 · 二层DNA精筛打分榜）
         ③ 命中历史（全部层 + 策略/日期/层筛选）
-        ④ 自动日报（v0.10.0：定时全市场扫描 → 汇总文档 → 飞书推送）
+        ④ AI日报（v0.10.0：定时全市场扫描 → 汇总文档 → 飞书推送）
 
 设计：
     - "本次" = 今天的 scan_history（按 trade_date/scan_time 过滤），
       按 layer 自动分流到对应子页。
     - "命中历史" = 全部历史，支持策略/日期/层多维度筛选。
-    - "自动日报" = 每日定时跑一次 batch 全市场扫描，结束后把当日全部结果汇总成
+    - "AI日报" = 每日定时跑一次 batch 全市场扫描，结束后把当日全部结果汇总成
       Markdown 并推送飞书（逻辑见 daily_report.py / feishu.py）。
     - 行情日历承担长期按日期归档（已有功能，本模块不重复）。
 """
@@ -24,17 +24,19 @@ import datetime
 import threading
 from typing import List, Optional
 
-from PyQt5.QtCore import QDate, QTime, QTimer, pyqtSignal
+from PyQt5.QtCore import QDate, QTime, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog,
-                             QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                             QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
+                             QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                             QListWidgetItem, QMessageBox, QPlainTextEdit,
+                             QProgressBar, QPushButton, QSpinBox, QSplitter,
                              QTableView, QTabWidget, QTimeEdit, QVBoxLayout, QWidget)
 
 import logging
 
 from data_feed import DataFeed, is_trading_time
-from daily_report import (DailyReportConfig, build_daily_report, parse_hhmm,
-                          resolve_scan_date, save_report, should_fire)
+from daily_report import (DEFAULT_PROFILE_ID, DailyReportConfig, build_daily_report,
+                          default_profile, parse_hhmm, resolve_scan_date,
+                          save_report, should_fire)
 from feishu import describe, is_configured, normalize_webhook, send_message, test_message
 import ai_summary
 from ai_summary import AIConfig
@@ -53,8 +55,303 @@ DNA_COLUMNS = ["code", "name", "signal_date", "综合得分", "骨架相似度",
                "买点定级", "最佳模具", "price", "pct", "微观诊断"]
 
 
+class PushSettingsDialog(QDialog):
+    """飞书推送凭证设置（v0.11.2：从 AI日报 主页面拆出的子界面）。
+
+    主页面只保留「推送设置…」入口和一行摘要，避免一屏堆满输入框。
+    控件命名为 mode / app_id / app_secret / receive_id / receive_type /
+    webhook / secret，便于主页面用别名复用。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("推送设置")
+        self.setMinimumWidth(720)
+
+        v = QVBoxLayout(self)
+
+        r_mode = QHBoxLayout()
+        r_mode.addWidget(QLabel("推送方式:"))
+        self.mode = QComboBox()
+        self.mode.addItem("自建应用机器人（App ID + Secret + 接收方）", "app")
+        self.mode.addItem("自定义机器人（Webhook 地址）", "webhook")
+        self.mode.currentIndexChanged.connect(self._on_mode_changed)
+        r_mode.addWidget(self.mode)
+        r_mode.addStretch(1)
+        self.test_btn = QPushButton("测试发送")
+        r_mode.addWidget(self.test_btn)
+        v.addLayout(r_mode)
+
+        r_app1 = QHBoxLayout()
+        r_app1.addWidget(QLabel("App ID:"))
+        self.app_id = QLineEdit()
+        self.app_id.setPlaceholderText("开发者后台 → 应用详情 → 凭证与基础信息")
+        r_app1.addWidget(self.app_id, 1)
+        r_app1.addWidget(QLabel("App Secret:"))
+        self.app_secret = QLineEdit()
+        self.app_secret.setEchoMode(QLineEdit.Password)
+        self.app_secret.setPlaceholderText("应用凭证里的 App Secret")
+        r_app1.addWidget(self.app_secret, 1)
+        v.addLayout(r_app1)
+
+        r_recv = QHBoxLayout()
+        r_recv.addWidget(QLabel("接收方:"))
+        self.receive_id = QLineEdit()
+        self.receive_id.setPlaceholderText(
+            "群 chat_id（oc_ 开头，机器人需在群里）/ open_id / user_id / 邮箱")
+        r_recv.addWidget(self.receive_id, 1)
+        r_recv.addWidget(QLabel("类型:"))
+        self.receive_type = QComboBox()
+        for _key, _label in (("chat_id", "群 chat_id"), ("open_id", "用户 open_id"),
+                             ("user_id", "用户 user_id"), ("email", "邮箱")):
+            self.receive_type.addItem(_label, _key)
+        r_recv.addWidget(self.receive_type)
+        v.addLayout(r_recv)
+
+        r_hook = QHBoxLayout()
+        r_hook.addWidget(QLabel("Webhook:"))
+        self.webhook = QLineEdit()
+        self.webhook.setPlaceholderText(
+            "群机器人 → 添加自定义机器人 里复制；只粘最后那串 token 也能自动补全")
+        r_hook.addWidget(self.webhook, 1)
+        r_hook.addWidget(QLabel("签名密钥:"))
+        self.secret = QLineEdit()
+        self.secret.setEchoMode(QLineEdit.Password)
+        self.secret.setPlaceholderText("机器人安全设置选「签名校验」才需要填")
+        r_hook.addWidget(self.secret, 1)
+        v.addLayout(r_hook)
+
+        r_bottom = QHBoxLayout()
+        r_bottom.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        r_bottom.addWidget(close_btn)
+        v.addLayout(r_bottom)
+
+        self._on_mode_changed()
+
+    def _on_mode_changed(self, *_):
+        """按推送方式启用/禁用对应输入框，避免填错地方。"""
+        is_app = (self.mode.currentData() or "app") != "webhook"
+        for w in (self.app_id, self.app_secret, self.receive_id, self.receive_type):
+            w.setEnabled(is_app)
+        for w in (self.webhook, self.secret):
+            w.setEnabled(not is_app)
+
+
+class ProfileManagerDialog(QDialog):
+    """日报方案管理（v0.11.3）。
+
+    一个「方案」就是一套完整要求：策略范围、内容模块、条数、AI、输出与推送。
+    时段只引用方案，多个时段可共用同一方案。
+    """
+
+    MODULES = (("breadth", "市场宽度"), ("layer1", "一层明细"), ("layer2", "二层明细"),
+               ("watch", "观察池"), ("alert", "提醒"), ("board", "板块行业分布"))
+
+    def __init__(self, profiles, strategies, current_id=None, parent=None):
+        super().__init__(parent)
+        import copy
+        self.profiles = copy.deepcopy(profiles) if profiles else [default_profile()]
+        self.strategies = strategies or []
+        self.setWindowTitle("日报方案管理")
+        self.resize(860, 560)
+
+        root = QVBoxLayout(self)
+
+        body = QHBoxLayout()
+        left = QVBoxLayout()
+        left.addWidget(QLabel("方案列表"))
+        self.list = QListWidget()
+        self.list.currentRowChanged.connect(self._on_select)
+        left.addWidget(self.list, 1)
+        r_btns = QHBoxLayout()
+        for text, slot in (("新建", self._new), ("复制", self._duplicate), ("删除", self._delete)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            r_btns.addWidget(b)
+        left.addLayout(r_btns)
+        body.addLayout(left, 2)
+
+        form = QVBoxLayout()
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("名称:"))
+        self.name_edit = QLineEdit()
+        r1.addWidget(self.name_edit, 1)
+        r1.addWidget(QLabel("备注:"))
+        self.note_edit = QLineEdit()
+        r1.addWidget(self.note_edit, 1)
+        form.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("策略范围:"))
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem("全部启用策略", 0)
+        self.scope_combo.addItem("指定策略", 1)
+        self.scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+        r2.addWidget(self.scope_combo)
+        r2.addStretch(1)
+        form.addLayout(r2)
+
+        self.strategy_list = QListWidget()
+        self.strategy_list.setMaximumHeight(120)
+        for s in self.strategies:
+            item = QListWidgetItem(f"{s.get('code') or '-'} {s.get('name')}")
+            item.setData(Qt.UserRole, s.get("id"))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            self.strategy_list.addItem(item)
+        form.addWidget(QLabel("指定策略（勾选；未选任何项时等同全部）"))
+        form.addWidget(self.strategy_list)
+
+        form.addWidget(QLabel("内容模块"))
+        r_mod = QHBoxLayout()
+        self.module_checks = {}
+        for key, label in self.MODULES:
+            cb = QCheckBox(label)
+            self.module_checks[key] = cb
+            r_mod.addWidget(cb)
+        r_mod.addStretch(1)
+        form.addLayout(r_mod)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("每策略最多列:"))
+        self.max_spin = QSpinBox()
+        self.max_spin.setRange(1, 50)
+        r3.addWidget(self.max_spin)
+        self.ai_check = QCheckBox("启用 AI 点评")
+        r3.addWidget(self.ai_check)
+        self.save_local_check = QCheckBox("保存本地文档")
+        r3.addWidget(self.save_local_check)
+        r3.addStretch(1)
+        form.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        r4.addWidget(QLabel("AI 额外要求:"))
+        self.ai_extra_edit = QLineEdit()
+        self.ai_extra_edit.setPlaceholderText("可选，例如「只讲风险，不展开个股」")
+        r4.addWidget(self.ai_extra_edit, 1)
+        form.addLayout(r4)
+
+        r5 = QHBoxLayout()
+        r5.addWidget(QLabel("推送接收方:"))
+        self.push_target_edit = QLineEdit()
+        self.push_target_edit.setPlaceholderText("留空 = 使用「推送设置」里的全局接收方")
+        r5.addWidget(self.push_target_edit, 1)
+        form.addLayout(r5)
+
+        form.addStretch(1)
+        r_save = QHBoxLayout()
+        apply_btn = QPushButton("保存当前方案")
+        apply_btn.clicked.connect(self._apply_form)
+        r_save.addWidget(apply_btn)
+        r_save.addStretch(1)
+        close_btn = QPushButton("完成")
+        close_btn.clicked.connect(self.accept)
+        r_save.addWidget(close_btn)
+        form.addLayout(r_save)
+        body.addLayout(form, 5)
+        root.addLayout(body)
+
+        self._reload_list(current_id)
+
+    # ---------------- 列表 ----------------
+    def _reload_list(self, select_id=None):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for p in self.profiles:
+            self.list.addItem(p["name"])
+        self.list.blockSignals(False)
+        idx = 0
+        if select_id:
+            for i, p in enumerate(self.profiles):
+                if p["id"] == select_id:
+                    idx = i
+                    break
+        self.list.setCurrentRow(idx)
+        self._on_select(idx)
+
+    def _current(self):
+        row = self.list.currentRow()
+        return self.profiles[row] if 0 <= row < len(self.profiles) else None
+
+    def _on_select(self, row):
+        p = self._current()
+        if not p:
+            return
+        self.name_edit.setText(p["name"])
+        self.note_edit.setText(p.get("note") or "")
+        self.scope_combo.setCurrentIndex(1 if p["strategy_ids"] else 0)
+        ids = set(p["strategy_ids"])
+        for i in range(self.strategy_list.count()):
+            item = self.strategy_list.item(i)
+            item.setCheckState(Qt.Checked if item.data(Qt.UserRole) in ids else Qt.Unchecked)
+        for key, cb in self.module_checks.items():
+            cb.setChecked(bool(p["modules"].get(key)))
+        self.max_spin.setValue(int(p["max_per_strategy"]))
+        self.ai_check.setChecked(bool(p["ai_enabled"]))
+        self.save_local_check.setChecked(bool(p["save_local"]))
+        self.ai_extra_edit.setText(p.get("ai_extra") or "")
+        self.push_target_edit.setText(p.get("push_target") or "")
+        self._on_scope_changed()
+
+    def _on_scope_changed(self, *_):
+        self.strategy_list.setEnabled(self.scope_combo.currentData() == 1)
+
+    # ---------------- 编辑 ----------------
+    def _apply_form(self):
+        p = self._current()
+        if not p:
+            return
+        p["name"] = self.name_edit.text().strip() or "未命名方案"
+        p["note"] = self.note_edit.text().strip()
+        if self.scope_combo.currentData() == 1:
+            p["strategy_ids"] = [self.strategy_list.item(i).data(Qt.UserRole)
+                                 for i in range(self.strategy_list.count())
+                                 if self.strategy_list.item(i).checkState() == Qt.Checked]
+        else:
+            p["strategy_ids"] = []
+        p["modules"] = {k: int(cb.isChecked()) for k, cb in self.module_checks.items()}
+        p["max_per_strategy"] = int(self.max_spin.value())
+        p["ai_enabled"] = int(self.ai_check.isChecked())
+        p["save_local"] = int(self.save_local_check.isChecked())
+        p["ai_extra"] = self.ai_extra_edit.text().strip()
+        p["push_target"] = self.push_target_edit.text().strip()
+        self.list.item(self.list.currentRow()).setText(p["name"])
+
+    def _new(self):
+        self._apply_form()
+        n = len(self.profiles) + 1
+        p = default_profile(name=f"新方案 {n}", id=f"p{datetime.datetime.now():%H%M%S}")
+        self.profiles.append(p)
+        self._reload_list(p["id"])
+
+    def _duplicate(self):
+        p = self._current()
+        if not p:
+            return
+        self._apply_form()
+        import copy
+        new = copy.deepcopy(p)
+        new["id"] = f"p{datetime.datetime.now():%H%M%S}"
+        new["name"] = p["name"] + " 副本"
+        self.profiles.append(new)
+        self._reload_list(new["id"])
+
+    def _delete(self):
+        p = self._current()
+        if not p or len(self.profiles) <= 1:
+            return
+        self.profiles = [x for x in self.profiles if x["id"] != p["id"]]
+        self._reload_list(self.profiles[0]["id"])
+
+    def accept(self):
+        self._apply_form()
+        super().accept()
+
+
 class ScanCenter(QWidget):
-    """选股模块（v0.8.9：三子页重构；v0.10.0：新增「自动日报」子页）。"""
+    """选股模块（v0.8.9：三子页重构；v0.10.0：新增「AI日报」子页）。"""
 
     # v0.10.0：飞书推送在工作线程执行，结果回主线程（避免网络阻塞界面）
     report_sent = pyqtSignal(bool, str)
@@ -74,13 +371,14 @@ class ScanCenter(QWidget):
         self._quotes_time = None
         self._pending_intraday = False
         self._latest_coarse = []  # 最近一次粗筛结果（精筛候选）
-        # ---- v0.10.0 自动日报状态 ----
+        # ---- v0.10.0 AI日报状态 ----
         self._daily_pending = False      # 定时任务已触发、等待扫描结束
         self._daily_day = None           # 本次日报对应的信号日
         self._silent_ui = False          # 定时任务期间不弹提示框
         self._daily_scheduled = False    # 本次是定时触发（据此决定是否记录「已执行」）
         self._daily_retry = 0            # 股票列表未就绪时的重试计数
         self._daily_cfg = None           # 配置内存缓存（_load_daily_cfg 填充）
+        self._fired_slot = ""            # v0.11.2：本次定时触发的时段（HH:MM）
         self._ai_cfg = None              # AI 点评配置缓存
         self._build_ui()
         self._load_layer1_today()
@@ -183,7 +481,7 @@ class ScanCenter(QWidget):
         self.tabs.addTab(self.tab_layer1, "本次一层")
         self.tabs.addTab(self.tab_layer2, "本次二层")
         self.tabs.addTab(self.tab_history, "命中历史")
-        self.tabs.addTab(self.tab_daily, "自动日报")   # v0.10.0
+        self.tabs.addTab(self.tab_daily, "AI日报")   # v0.10.0
         root.addWidget(self.tabs, 1)
 
         self._build_tab_layer1()
@@ -273,13 +571,14 @@ class ScanCenter(QWidget):
         self.table_history.doubleClicked.connect(lambda _i: self._view_chart_from(self.table_history))
         v.addWidget(self.table_history)
 
-    # ---------- 子页 4：自动日报（v0.10.0） ----------
+    # ---------- 子页 4：AI日报（v0.10.0） ----------
     def _build_tab_daily(self):
         v = QVBoxLayout(self.tab_daily)
 
         tip = QLabel(
-            "◆ 每天定时跑一次「盘前/盘后全市场扫描」→ 当日全部策略结果汇总成 Markdown 文档"
+            "◆ 每天定时跑「盘前/盘后全市场扫描」→ 当日全部策略结果汇总成 Markdown 文档"
             " → 通过飞书机器人推送到群里/个人。\n"
+            "   · 可添加多个执行时段（同级），每个时段当天各推送一次；"
             "   · 扫描范围 = 全部「盘前盘后全市场」节奏的启用策略（含二层 DNA 串联）；"
             "信号日固定为当天，避免区间扫描把多日结果混在一起。\n"
             "   · 程序需要在设定时间处于运行状态；错过时间时可在下方勾选「启动时补跑」。")
@@ -290,11 +589,6 @@ class ScanCenter(QWidget):
         row1 = QHBoxLayout()
         self.daily_enabled = QCheckBox("启用每日定时扫描")
         row1.addWidget(self.daily_enabled)
-        row1.addWidget(QLabel("执行时间:"))
-        self.daily_time = QTimeEdit()
-        self.daily_time.setDisplayFormat("HH:mm")
-        self.daily_time.setTime(QTime(15, 30))
-        row1.addWidget(self.daily_time)
         self.daily_weekday = QCheckBox("仅工作日")
         row1.addWidget(self.daily_weekday)
         self.daily_catchup = QCheckBox("启动时补跑当天")
@@ -302,67 +596,110 @@ class ScanCenter(QWidget):
             "在设定时间之后才打开程序时，当天仍补执行一次；\n"
             "不勾选则只在设定时间后 2 小时宽限内自动执行")
         row1.addWidget(self.daily_catchup)
+        self.profile_mgr_btn = QPushButton("方案管理…")
+        self.profile_mgr_btn.setToolTip("新建、复制、编辑、删除日报方案")
+        self.profile_mgr_btn.clicked.connect(self._open_profile_manager)
+        row1.addWidget(self.profile_mgr_btn)
         row1.addStretch(1)
         self.daily_last_label = QLabel("上次执行：—")
         row1.addWidget(self.daily_last_label)
         v.addLayout(row1)
 
-        # ---- 飞书：推送方式 ----
-        r_mode = QHBoxLayout()
-        r_mode.addWidget(QLabel("推送方式:"))
-        self.feishu_mode = QComboBox()
-        self.feishu_mode.addItem("自建应用机器人（App ID + Secret + 接收方）", "app")
-        self.feishu_mode.addItem("自定义机器人（Webhook 地址）", "webhook")
-        self.feishu_mode.currentIndexChanged.connect(self._on_feishu_mode_changed)
-        r_mode.addWidget(self.feishu_mode)
-        r_mode.addStretch(1)
-        self.feishu_test_btn = QPushButton("测试发送")
+        # ---- 执行时段 + 时段详情（v0.11.3：时段引用日报方案）----
+        self._profiles = []
+        self._slots = []
+        self._loading_daily = False
+
+        split = QSplitter(Qt.Horizontal)
+
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.addWidget(QLabel("执行时段（选中后在右侧设置该时段的要求）"))
+        self.daily_slot_list = QListWidget()
+        self.daily_slot_list.currentRowChanged.connect(self._on_slot_selected)
+        lv.addWidget(self.daily_slot_list, 1)
+        r_slot_btns = QHBoxLayout()
+        self.new_slot_time = QTimeEdit()
+        self.new_slot_time.setDisplayFormat("HH:mm")
+        self.new_slot_time.setTime(QTime(15, 30))
+        self.new_slot_time.setToolTip("新时段的时间；点「添加」加入左侧列表")
+        r_slot_btns.addWidget(self.new_slot_time)
+        self.daily_add_btn = QPushButton("＋ 添加")
+        self.daily_add_btn.clicked.connect(self._add_daily_slot)
+        r_slot_btns.addWidget(self.daily_add_btn)
+        self.daily_remove_btn = QPushButton("删除时段")
+        self.daily_remove_btn.clicked.connect(self._remove_daily_slot)
+        r_slot_btns.addWidget(self.daily_remove_btn)
+        lv.addLayout(r_slot_btns)
+        split.addWidget(left)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(QLabel("时段详情"))
+        r_d1 = QHBoxLayout()
+        r_d1.addWidget(QLabel("时间:"))
+        self.daily_time = QTimeEdit()
+        self.daily_time.setDisplayFormat("HH:mm")
+        self.daily_time.setTime(QTime(15, 30))
+        self.daily_time.timeChanged.connect(self._on_slot_time_changed)
+        r_d1.addWidget(self.daily_time)
+        self.slot_enabled = QCheckBox("启用该时段")
+        self.slot_enabled.toggled.connect(self._on_slot_enabled_changed)
+        r_d1.addWidget(self.slot_enabled)
+        r_d1.addWidget(QLabel("日报方案:"))
+        self.slot_profile = QComboBox()
+        self.slot_profile.currentIndexChanged.connect(self._on_slot_profile_changed)
+        r_d1.addWidget(self.slot_profile, 1)
+        self.profile_edit_btn = QPushButton("编辑方案…")
+        self.profile_edit_btn.clicked.connect(self._edit_current_profile)
+        r_d1.addWidget(self.profile_edit_btn)
+        rv.addLayout(r_d1)
+
+        r_d2 = QHBoxLayout()
+        r_d2.addWidget(QLabel("每策略最多列:"))
+        self.daily_max = QSpinBox()
+        self.daily_max.setRange(1, 50)
+        self.daily_max.setValue(10)
+        self.daily_max.setToolTip("修改后作用于当前时段所选方案")
+        self.daily_max.valueChanged.connect(self._on_profile_max_changed)
+        r_d2.addWidget(self.daily_max)
+        r_d2.addStretch(1)
+        rv.addLayout(r_d2)
+
+        self.profile_summary = QLabel("")
+        self.profile_summary.setWordWrap(True)
+        self.profile_summary.setStyleSheet("color:#555;")
+        rv.addWidget(self.profile_summary)
+        rv.addStretch(1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        v.addWidget(split, 1)
+
+        # ---- 飞书推送：凭证收进子界面，主页只留摘要与入口 ----
+        self.push_dialog = PushSettingsDialog(self)
+        self.feishu_mode = self.push_dialog.mode
+        self.feishu_webhook = self.push_dialog.webhook
+        self.feishu_secret = self.push_dialog.secret
+        self.feishu_app_id = self.push_dialog.app_id
+        self.feishu_app_secret = self.push_dialog.app_secret
+        self.feishu_receive_id = self.push_dialog.receive_id
+        self.feishu_receive_type = self.push_dialog.receive_type
+        self.feishu_test_btn = self.push_dialog.test_btn
         self.feishu_test_btn.clicked.connect(self._test_feishu)
-        r_mode.addWidget(self.feishu_test_btn)
-        v.addLayout(r_mode)
 
-        # ---- 应用机器人（app_id + app_secret + receive_id） ----
-        r_app = QHBoxLayout()
-        r_app.addWidget(QLabel("App ID:"))
-        self.feishu_app_id = QLineEdit()
-        self.feishu_app_id.setPlaceholderText(
-            "开发者后台 → 应用详情 → 凭证与基础信息")
-        r_app.addWidget(self.feishu_app_id, 1)
-        r_app.addWidget(QLabel("App Secret:"))
-        self.feishu_app_secret = QLineEdit()
-        self.feishu_app_secret.setEchoMode(QLineEdit.Password)
-        self.feishu_app_secret.setPlaceholderText("应用凭证里的 App Secret")
-        r_app.addWidget(self.feishu_app_secret, 1)
-        v.addLayout(r_app)
-
-        r_recv = QHBoxLayout()
-        r_recv.addWidget(QLabel("接收方:"))
-        self.feishu_receive_id = QLineEdit()
-        self.feishu_receive_id.setPlaceholderText(
-            "群 chat_id（oc_ 开头，机器人需在群里）/ open_id / user_id / 邮箱")
-        r_recv.addWidget(self.feishu_receive_id, 1)
-        r_recv.addWidget(QLabel("类型:"))
-        self.feishu_receive_type = QComboBox()
-        for _key, _label in (("chat_id", "群 chat_id"), ("open_id", "用户 open_id"),
-                             ("user_id", "用户 user_id"), ("email", "邮箱")):
-            self.feishu_receive_type.addItem(_label, _key)
-        r_recv.addWidget(self.feishu_receive_type)
-        v.addLayout(r_recv)
-
-        # ---- 自定义机器人（Webhook） ----
-        r_hook = QHBoxLayout()
-        r_hook.addWidget(QLabel("Webhook:"))
-        self.feishu_webhook = QLineEdit()
-        self.feishu_webhook.setPlaceholderText(
-            "群机器人 → 添加自定义机器人 里复制；只粘最后那串 token 也能自动补全")
-        r_hook.addWidget(self.feishu_webhook, 1)
-        r_hook.addWidget(QLabel("签名密钥:"))
-        self.feishu_secret = QLineEdit()
-        self.feishu_secret.setEchoMode(QLineEdit.Password)
-        self.feishu_secret.setPlaceholderText(
-            "机器人安全设置选「签名校验」才需要填")
-        r_hook.addWidget(self.feishu_secret, 1)
-        v.addLayout(r_hook)
+        r_push = QHBoxLayout()
+        r_push.addWidget(QLabel("飞书推送:"))
+        self.push_summary = QLabel("未配置")
+        self.push_summary.setStyleSheet("color:#666;")
+        r_push.addWidget(self.push_summary, 1)
+        self.push_settings_btn = QPushButton("推送设置…")
+        self.push_settings_btn.setToolTip("配置推送方式、App ID / Secret、接收方或 Webhook")
+        self.push_settings_btn.clicked.connect(self._open_push_settings)
+        r_push.addWidget(self.push_settings_btn)
+        v.addLayout(r_push)
 
         # ---- AI 点评（v0.10.4）----
         r_ai1 = QHBoxLayout()
@@ -397,25 +734,6 @@ class ScanCenter(QWidget):
         self.ai_test_btn.clicked.connect(self._test_ai)
         r_ai2.addWidget(self.ai_test_btn)
         v.addLayout(r_ai2)
-
-        # ---- 内容选项 ----
-        r_opt = QHBoxLayout()
-        r_opt.addWidget(QLabel("每策略最多列:"))
-        self.daily_max = QSpinBox()
-        self.daily_max.setRange(1, 50)
-        self.daily_max.setValue(10)
-        r_opt.addWidget(self.daily_max)
-        self.daily_inc_watch = QCheckBox("含观察池")
-        self.daily_inc_watch.setChecked(True)
-        r_opt.addWidget(self.daily_inc_watch)
-        self.daily_inc_alert = QCheckBox("含提醒")
-        self.daily_inc_alert.setChecked(True)
-        r_opt.addWidget(self.daily_inc_alert)
-        self.daily_save_local = QCheckBox("保存本地文档")
-        self.daily_save_local.setChecked(True)
-        r_opt.addWidget(self.daily_save_local)
-        r_opt.addStretch(1)
-        v.addLayout(r_opt)
 
         # ---- 操作 ----
         r_act = QHBoxLayout()
@@ -633,7 +951,7 @@ class ScanCenter(QWidget):
             self._daily_pending = False
             self._silent_ui = False
             self._daily_log(f"✗ 扫描失败：{msg}")
-            self.statusBarHint(f"自动日报：扫描失败 {msg}")
+            self.statusBarHint(f"AI日报：扫描失败 {msg}")
             return
         QMessageBox.critical(self, "扫描失败", msg)
 
@@ -904,24 +1222,200 @@ class ScanCenter(QWidget):
         SummaryDialog("\n".join(lines), self).exec_()
 
     # ===================================================================
-    #  v0.10.0 自动日报：定时全市场扫描 → 汇总文档 → 飞书推送
+    #  v0.10.0 AI日报：定时全市场扫描 → 汇总文档 → 飞书推送
     # ===================================================================
     def _daily_log(self, text):
-        """写「自动日报」子页的运行日志（同时进 app.log）。"""
+        """写「AI日报」子页的运行日志（同时进 app.log）。"""
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
         try:
             self.daily_log_view.appendPlainText(f"[{stamp}] {text}")
         except AttributeError:
             pass
-        log.info("自动日报: %s", text)
+        log.info("AI日报: %s", text)
 
     # ---------------- 配置 ----------------
+    def _daily_times(self):
+        """当前时段列表里的所有时间（含停用，按时间排序）。"""
+        return sorted(s["time"] for s in self._slots)
+
+    def _set_daily_times(self, times):
+        """按给定时间重建时段，尽量保留原有时段绑定的方案。"""
+        keep = {s["time"]: s for s in self._slots}
+        pid = (self._profiles[0]["id"] if self._profiles else DEFAULT_PROFILE_ID)
+        self._slots = [keep.get(t, {"time": t, "enabled": 1, "profile_id": pid})
+                       for t in sorted(set(times or []))]
+        self._refresh_slot_list()
+
+    def _refresh_slot_list(self, select_time=None):
+        """重建左侧时段列表，并同步右侧详情。"""
+        self.daily_slot_list.blockSignals(True)
+        self.daily_slot_list.clear()
+        for s in self._slots:
+            name = next((p["name"] for p in self._profiles
+                         if p["id"] == s["profile_id"]), "未命名方案")
+            text = f"{s['time']}  ·  {name}" + ("" if s["enabled"] else "  （已停用）")
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, s["time"])
+            self.daily_slot_list.addItem(item)
+        self.daily_slot_list.blockSignals(False)
+
+        row = 0
+        if select_time:
+            for i, s in enumerate(self._slots):
+                if s["time"] == select_time:
+                    row = i
+                    break
+        if self._slots:
+            self.daily_slot_list.setCurrentRow(min(row, len(self._slots) - 1))
+            self._on_slot_selected(self.daily_slot_list.currentRow())
+        else:
+            self.profile_summary.setText("还没有执行时段，点左下角「＋ 添加时段」")
+
+    def _refresh_profile_combo(self, select_pid=None):
+        """把方案库填进下拉框。"""
+        pid = select_pid or self.slot_profile.currentData()
+        self.slot_profile.blockSignals(True)
+        self.slot_profile.clear()
+        for p in self._profiles:
+            self.slot_profile.addItem(p["name"], p["id"])
+        idx = self.slot_profile.findData(pid) if pid else 0
+        self.slot_profile.setCurrentIndex(max(0, idx))
+        self.slot_profile.blockSignals(False)
+
+    def _current_slot(self):
+        row = self.daily_slot_list.currentRow()
+        return self._slots[row] if 0 <= row < len(self._slots) else None
+
+    def _current_profile(self):
+        pid = self.slot_profile.currentData()
+        for p in self._profiles:
+            if p["id"] == pid:
+                return p
+        return self._profiles[0] if self._profiles else default_profile()
+
+    def _on_slot_selected(self, row):
+        """切换时段：把该时段的时间/启用/方案回填到右侧详情。"""
+        slot = self._current_slot()
+        self._loading_daily = True
+        if slot:
+            hh, mm = parse_hhmm(slot["time"])
+            self.daily_time.setTime(QTime(hh, mm))
+            self.slot_enabled.setChecked(bool(slot["enabled"]))
+            self._refresh_profile_combo(slot["profile_id"])
+        self.daily_max.setValue(int(self._current_profile()["max_per_strategy"]))
+        self._loading_daily = False
+        self._refresh_profile_summary()
+
+    def _on_slot_time_changed(self, *_):
+        """修改详情里的时间 → 更新当前时段（去重）。"""
+        slot = self._current_slot()
+        if not slot or self._loading_daily:
+            return
+        hm = self.daily_time.time().toString("HH:mm")
+        if hm == slot["time"]:
+            return
+        if any(s is not slot and s["time"] == hm for s in self._slots):
+            self._daily_log(f"  {hm} 已被其他时段占用")
+            self._loading_daily = True
+            hh, mm = parse_hhmm(slot["time"])
+            self.daily_time.setTime(QTime(hh, mm))
+            self._loading_daily = False
+            return
+        slot["time"] = hm
+        self._slots.sort(key=lambda s: s["time"])
+        self._refresh_slot_list(select_time=hm)
+
+    def _on_slot_enabled_changed(self, checked):
+        slot = self._current_slot()
+        if slot and not self._loading_daily:
+            slot["enabled"] = int(bool(checked))
+            self._refresh_slot_list(select_time=slot["time"])
+
+    def _on_slot_profile_changed(self, *_):
+        slot = self._current_slot()
+        if slot and not self._loading_daily:
+            slot["profile_id"] = self.slot_profile.currentData() or DEFAULT_PROFILE_ID
+            self._refresh_slot_list(select_time=slot["time"])
+        self._refresh_profile_summary()
+
+    def _on_profile_max_changed(self, value):
+        if self._loading_daily:
+            return
+        self._current_profile()["max_per_strategy"] = int(value)
+        self._refresh_profile_summary()
+
+    def _refresh_profile_summary(self):
+        """右侧方案摘要：让用户一眼看到该时段到底会输出什么。"""
+        p = self._current_profile()
+        on = [label for key, label in (("breadth", "市场宽度"), ("layer1", "一层"),
+                                       ("layer2", "二层"), ("watch", "观察池"),
+                                       ("alert", "提醒"), ("board", "板块分布"))
+              if p["modules"].get(key)]
+        scope = ("全部启用策略" if not p.get("strategy_ids")
+                 else f"指定 {len(p['strategy_ids'])} 个策略")
+        self.profile_summary.setText(
+            f"方案「{p['name']}」：{scope}｜内容：{'、'.join(on) or '无'}"
+            f"｜每策略 {p['max_per_strategy']} 只｜AI：{'开' if p['ai_enabled'] else '关'}"
+            f"｜推送：{p.get('push_target') or '跟随全局'}")
+
+    def _add_daily_slot(self):
+        """按左侧输入框的时间新增时段；方案沿用当前详情里选中的方案。"""
+        hm = self.new_slot_time.time().toString("HH:mm")
+        if any(s["time"] == hm for s in self._slots):
+            self._daily_log(f"  {hm} 已在时段列表中")
+            return
+        pid = self.slot_profile.currentData() or self._profiles[0]["id"]
+        self._slots.append({"time": hm, "enabled": 1, "profile_id": pid})
+        self._slots.sort(key=lambda s: s["time"])
+        self._refresh_slot_list(select_time=hm)
+        self._daily_log(f"  已添加时段 {hm}（方案：{self._current_profile()['name']}）")
+
+    def _remove_daily_slot(self):
+        """删除当前选中的时段。"""
+        slot = self._current_slot()
+        if not slot:
+            return
+        self._slots = [s for s in self._slots if s is not slot]
+        self._refresh_slot_list()
+        self._daily_log(f"  已删除时段 {slot['time']}")
+
+    def _open_profile_manager(self):
+        """打开方案管理；关闭后刷新下拉与摘要。"""
+        strategies = self.db.list_strategies(enabled_only=True)
+        dlg = ProfileManagerDialog(self._profiles, strategies,
+                                   current_id=self.slot_profile.currentData(),
+                                   parent=self)
+        if dlg.exec_() == QDialog.Accepted:
+            self._profiles = dlg.profiles
+            ids = {p["id"] for p in self._profiles}
+            for s in self._slots:
+                if s["profile_id"] not in ids:
+                    s["profile_id"] = self._profiles[0]["id"]
+            self._refresh_profile_combo(self.slot_profile.currentData())
+            slot = self._current_slot()
+            self._refresh_slot_list(select_time=slot["time"] if slot else None)
+            self._daily_log(f"  方案已更新：{len(self._profiles)} 套")
+
+    def _edit_current_profile(self):
+        self._open_profile_manager()
+
+    def _open_push_settings(self):
+        """打开推送设置子界面；关闭后刷新摘要。"""
+        self.push_dialog.exec_()
+        self._refresh_push_summary()
+
+    def _refresh_push_summary(self):
+        """主页那行推送摘要：只显示脱敏后的配置概览。"""
+        creds = self._feishu_creds()
+        self.push_summary.setText(
+            describe(creds) if is_configured(creds) else "未配置（点右侧按钮填写）")
+
     def _load_daily_cfg(self):
         cfg = DailyReportConfig.load(self.db)
         self._daily_cfg = cfg          # 内存缓存：tick 每 30 秒跑一次，不再读库
+        self._profiles = list(cfg.profiles or [])
+        self._slots = list(cfg.daily_slots())
         self.daily_enabled.setChecked(cfg.enabled)
-        hh, mm = parse_hhmm(cfg.hhmm)
-        self.daily_time.setTime(QTime(hh, mm))
         self.daily_weekday.setChecked(cfg.weekday_only)
         self.daily_catchup.setChecked(cfg.catchup)
         self.feishu_mode.setCurrentIndex(
@@ -934,13 +1428,14 @@ class ScanCenter(QWidget):
         self.feishu_receive_type.setCurrentIndex(
             max(0, self.feishu_receive_type.findData(cfg.receive_id_type)))
         self._on_feishu_mode_changed()
-        self.daily_max.setValue(cfg.max_per_strategy)
-        self.daily_inc_watch.setChecked(cfg.include_watch)
-        self.daily_inc_alert.setChecked(cfg.include_alert)
-        self.daily_save_local.setChecked(cfg.save_local)
+        self._refresh_push_summary()
+        self._refresh_profile_combo(
+            self._slots[0]["profile_id"] if self._slots else None)
+        self._refresh_slot_list()
+        last = cfg.last_slot or cfg.last_run
         self.daily_last_label.setText(
-            f"上次执行：{cfg.last_run}" if cfg.last_run else "上次执行：—")
-        # ---- v0.10.4 AI 点评 ----
+            f"上次执行：{last}" if last else "上次执行：—")
+        # ---- v0.10.4 AI 点评（全局凭证）----
         ai = AIConfig.load(self.db)
         self._ai_cfg = ai
         self.ai_enabled.setChecked(ai.enabled)
@@ -950,13 +1445,8 @@ class ScanCenter(QWidget):
         self.ai_extra.setText(ai.extra_prompt)
 
     def _on_feishu_mode_changed(self, *_):
-        """按推送方式启用/禁用对应输入框，避免填错地方。"""
-        is_app = (self.feishu_mode.currentData() or "app") != "webhook"
-        for w in (self.feishu_app_id, self.feishu_app_secret,
-                  self.feishu_receive_id, self.feishu_receive_type):
-            w.setEnabled(is_app)
-        for w in (self.feishu_webhook, self.feishu_secret):
-            w.setEnabled(not is_app)
+        """按推送方式启用/禁用对应输入框（实际控件在推送设置子界面里）。"""
+        self.push_dialog._on_mode_changed()
 
     def _feishu_creds(self):
         """从界面读出推送凭证（给 feishu.send_message 用）。"""
@@ -971,12 +1461,17 @@ class ScanCenter(QWidget):
         }
 
     def _collect_daily_cfg(self):
-        """从界面控件读出当前配置（不读库；last_run 取内存缓存，避免 tick 反复查库）。"""
+        """从界面读取配置（不读库；last_run 取内存缓存，避免 tick 反复查库）。"""
         cached = getattr(self, "_daily_cfg", None)
         creds = self._feishu_creds()
+        times = self._daily_times() or [self.daily_time.time().toString("HH:mm")]
+        prof = self._current_profile()
         return DailyReportConfig(
             enabled=self.daily_enabled.isChecked(),
-            hhmm=self.daily_time.time().toString("HH:mm"),
+            hhmm=times[0],
+            times=times,
+            profiles=list(self._profiles),
+            slots=[dict(s) for s in self._slots],
             weekday_only=self.daily_weekday.isChecked(),
             mode=creds["mode"],
             webhook=creds["webhook"],
@@ -985,12 +1480,14 @@ class ScanCenter(QWidget):
             app_secret=creds["app_secret"],
             receive_id=creds["receive_id"],
             receive_id_type=creds["receive_id_type"],
-            max_per_strategy=self.daily_max.value(),
-            include_watch=self.daily_inc_watch.isChecked(),
-            include_alert=self.daily_inc_alert.isChecked(),
-            save_local=self.daily_save_local.isChecked(),
+            # 兼容字段：取当前时段方案的设置（旧调用方仍可读）
+            max_per_strategy=int(prof["max_per_strategy"]),
+            include_watch=bool(prof["modules"].get("watch")),
+            include_alert=bool(prof["modules"].get("alert")),
+            save_local=bool(prof["save_local"]),
             catchup=self.daily_catchup.isChecked(),
-            last_run=cached.last_run if cached else "")
+            last_run=cached.last_run if cached else "",
+            last_slot=cached.last_slot if cached else "")
 
     def _collect_ai_cfg(self):
         """从界面读 AI 配置（不落库）。"""
@@ -1014,29 +1511,33 @@ class ScanCenter(QWidget):
             self.feishu_webhook.setText(fixed)
         cfg.save(self.db)
         self._daily_cfg = cfg
+        self._refresh_push_summary()
         # v0.10.4：AI 点评配置一并保存
         ai = self._collect_ai_cfg()
         ai.save(self.db)
         self._ai_cfg = ai
+        last = cfg.last_slot or cfg.last_run
         self.daily_last_label.setText(
-            f"上次执行：{cfg.last_run}" if cfg.last_run else "上次执行：—")
+            f"上次执行：{last}" if last else "上次执行：—")
         creds = cfg.credentials()
         self._daily_log(
-            f"✓ 配置已保存：{'启用' if cfg.enabled else '未启用'}，每天 {cfg.hhmm}"
+            f"✓ 配置已保存：{'启用' if cfg.enabled else '未启用'}，每天 "
+            f"{'、'.join(cfg.effective_times())}"
             f"{'，仅工作日' if cfg.weekday_only else ''}"
             f"{'，启动时补跑' if cfg.catchup else ''}；"
             f"推送：{describe(creds) if is_configured(creds) else '未配置完整'}；"
             f"AI：{'启用 ' + ai.model if ai.enabled else '未启用'}")
-        self.statusBarHint("自动日报配置已保存")
+        self.statusBarHint("AI日报配置已保存")
 
     # ---------------- 定时触发 ----------------
     def _on_daily_tick(self):
         if self._daily_pending:
             return
         cfg = self._collect_daily_cfg()
-        fire, reason = should_fire(cfg)
+        fire, reason, slot = should_fire(cfg)
         if fire:
             self._daily_log(f"⏰ 定时触发（{reason}）")
+            self._fired_slot = slot
             self._daily_scheduled = True
             self._start_daily_job(reason)
 
@@ -1045,9 +1546,10 @@ class ScanCenter(QWidget):
         cfg = self._collect_daily_cfg()
         if not cfg.enabled or not cfg.catchup:
             return
-        fire, reason = should_fire(cfg)
+        fire, reason, slot = should_fire(cfg)
         if fire:
             self._daily_log(f"⏰ 启动补跑（{reason}）")
+            self._fired_slot = slot
             self._daily_scheduled = True
             self._start_daily_job(reason)
 
@@ -1165,33 +1667,60 @@ class ScanCenter(QWidget):
         if not day:
             day = self._daily_day if auto else None
         day = day or datetime.date.today().isoformat()
+
+        # 定时/补跑用触发时段的方案；手动运行用当前选中时段的方案
+        if self._daily_scheduled and self._fired_slot:
+            slot_time = self._fired_slot
+        else:
+            slot = self._current_slot()
+            slot_time = slot["time"] if slot else None
+        profile = cfg.profile_for(slot_time)
+        mods = profile["modules"]
+
         try:
             rep = build_daily_report(
                 self.db, day=day,
-                max_per_strategy=cfg.max_per_strategy,
-                include_watch=cfg.include_watch,
-                include_alert=cfg.include_alert)
+                max_per_strategy=profile["max_per_strategy"],
+                include_watch=bool(mods.get("watch")),
+                include_alert=bool(mods.get("alert")),
+                strategy_ids=profile.get("strategy_ids") or None,
+                include_layer1=bool(mods.get("layer1")),
+                include_layer2=bool(mods.get("layer2")),
+                include_breadth=bool(mods.get("breadth")))
         except Exception as e:  # noqa: BLE001
             log.exception("生成选股日报失败")
             self._daily_log(f"✗ 生成日报失败：{e}")
             return
 
         st = rep["stats"]
-        self._daily_log(f"■ 日报已生成：策略 {st['strategies']} 个，命中 {st['total']} 只"
-                        f"（一层 {st['layer1']} / 二层 {st['layer2']}）")
+        self._daily_log(f"■ 日报已生成（方案：{profile['name']}）：策略 {st['strategies']} 个，"
+                        f"命中 {st['total']} 只（一层 {st['layer1']} / 二层 {st['layer2']}）")
 
         ai_cfg = self._collect_ai_cfg()
         # AI 点评 + 落盘 + 推送统一放工作线程（网络与文件 IO 都不阻塞界面）
-        self._compose_and_push(rep, cfg, ai_cfg, day, auto=auto)
+        self._compose_and_push(rep, cfg, ai_cfg, day, auto=auto, profile=profile)
 
         # 只有「定时/补跑」才记为今日已执行，避免手动提前生成把定时任务顶掉
         if self._daily_scheduled:
-            cfg.mark_ran(self.db, day)
+            cfg.mark_ran(self.db, day, self._fired_slot or None)
             self._daily_cfg = cfg
-            self.daily_last_label.setText(f"上次执行：{day}")
+            self.daily_last_label.setText(
+                f"上次执行：{cfg.last_slot or day}")
 
-    def _compose_and_push(self, rep, cfg, ai_cfg, day, auto=False):
-        """AI 点评 → 组装文档 → 落盘 → 推送（v0.10.4，全部在后台线程）。"""
+    def _compose_and_push(self, rep, cfg, ai_cfg, day, auto=False, profile=None):
+        """AI 点评 → 组装文档 → 落盘 → 推送（v0.10.4，全部在后台线程）。
+
+        v0.11.3：按方案决定 AI 开关/额外要求、是否落盘、推送接收方。
+        """
+        profile = profile or cfg.profile_for(None)
+        mods = profile.get("modules") or {}
+        # 方案级 AI 开关：方案关掉或全局没启用时不调模型
+        ai_cfg = AIConfig(**{**ai_cfg.__dict__,
+                             "enabled": bool(ai_cfg.enabled and profile["ai_enabled"]),
+                             "extra_prompt": profile.get("ai_extra") or ai_cfg.extra_prompt})
+        save_local = bool(profile["save_local"])
+        push_target = (profile.get("push_target") or "").strip()
+
         def _work():
             doc = rep["markdown"]
             lines = list(rep["feishu_lines"])
@@ -1204,7 +1733,8 @@ class ScanCenter(QWidget):
                     self.daily_log_line.emit(f"  AI 生成点评中（{ai_cfg.model}）…")
                     try:
                         ok, text, info = ai_summary.summarize(
-                            rep, ai_cfg, db=getattr(self, "db", None))
+                            rep, ai_cfg, db=getattr(self, "db", None),
+                            include_dist=bool(mods.get("board", 1)))
                     except Exception as e:  # noqa: BLE001
                         ok, text, info = False, f"调用异常: {e}", {}
                     if ok and text:
@@ -1214,9 +1744,11 @@ class ScanCenter(QWidget):
                             f"  ✓ AI 点评完成（{ai_summary.format_info(info)}）")
                     else:
                         self.daily_log_line.emit(f"  ✗ AI 点评失败：{text}")
+            elif not profile["ai_enabled"]:
+                self.daily_log_line.emit("  （本方案未启用 AI 点评）")
 
             # ---- 落盘 ----
-            if cfg.save_local:
+            if save_local:
                 try:
                     path = save_report(day, doc)
                     self.daily_log_line.emit(f"  文档：{path}")
@@ -1230,6 +1762,8 @@ class ScanCenter(QWidget):
 
             # ---- 推送 ----
             creds = cfg.credentials()
+            if push_target:
+                creds["receive_id"] = push_target       # 方案指定接收方
             if not is_configured(creds):
                 self.daily_log_line.emit("✗ 飞书推送凭证没填全，跳过推送（文档已生成）")
                 return

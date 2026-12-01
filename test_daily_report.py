@@ -70,6 +70,30 @@ check("宽限内自动补", should_fire(BASE, _on(0, 16, 30))[0] is True)
 check("非工作日限制放开", should_fire(
     DailyReportConfig(**{**BASE.__dict__, "weekday_only": False}), sat)[0] is True)
 
+# v0.11.2：多时段——每个时段当天各触发一次，只补最晚的已到点时段
+MULTI = DailyReportConfig(enabled=True, hhmm="09:30", weekday_only=True,
+                          catchup=False, last_run="",
+                          times=["09:30", "14:50"])
+check("多时段：未到首段不触发",
+      should_fire(MULTI, _on(0, 9, 25))[0] is False)
+check("多时段：首段到点触发",
+      should_fire(MULTI, _on(0, 9, 30))[:1] == (True,)
+      and should_fire(MULTI, _on(0, 9, 30))[2] == "09:30")
+check("多时段：首段已执行不重复",
+      should_fire(DailyReportConfig(**{**MULTI.__dict__,
+                                       "last_run": "2026-11-23",
+                                       "last_slot": "2026-11-23 09:30"}),
+                  _on(0, 10, 0))[0] is False)
+check("多时段：次段到点触发",
+      should_fire(MULTI, _on(0, 14, 50))[2] == "14:50")
+check("多时段：只补最晚时段",
+      should_fire(MULTI, _on(0, 15, 0))[2] == "14:50")
+check("多时段：全部跑完不再触发",
+      should_fire(DailyReportConfig(**{**MULTI.__dict__,
+                                       "last_run": "2026-11-23",
+                                       "last_slot": "2026-11-23 14:50"}),
+                  _on(0, 15, 30))[0] is False)
+
 # ===========================================================================
 print("=== 2. 飞书消息体 + 签名 ===")
 # ===========================================================================
@@ -314,6 +338,21 @@ check("mark_ran 落库", DailyReportConfig.load(db).last_run == "2026-01-02")
 check("parse_hhmm 非法回退", dr.parse_hhmm("bad") == (15, 30))
 check("parse_hhmm 正常", dr.parse_hhmm("09:05") == (9, 5))
 
+# v0.11.3：日报方案库 + 时段引用
+prof_a = dr.default_profile(name="盘前速览")
+prof_b = dr.default_profile(name="收盘复盘", max_per_strategy=20, ai_enabled=0)
+prof_b["id"] = "pB"
+DailyReportConfig(enabled=True, profiles=[prof_a, prof_b],
+                  slots=[{"time": "09:30", "enabled": 1, "profile_id": prof_a["id"]},
+                         {"time": "14:50", "enabled": 0, "profile_id": "pB"}]).save(db)
+loaded = DailyReportConfig.load(db)
+check("方案库回读", [p["name"] for p in loaded.profiles] == ["盘前速览", "收盘复盘"])
+check("时段绑定方案", loaded.profile_for("09:30")["name"] == "盘前速览")
+check("停用时段不参与触发", loaded.effective_times() == ["09:30"])
+check("方案模块开关回读", loaded.profile_for("09:30")["modules"]["board"] == 1)
+check("方案条数回读", loaded.profile_for("09:30")["max_per_strategy"] == 10)
+cfg.save(db)   # 恢复第 5 节的配置，后续界面用例依赖它
+
 # ===========================================================================
 print("=== 5b. 信号日回退（v0.10.3） ===")
 # ===========================================================================
@@ -487,9 +526,9 @@ try:
     worker = Worker(DataFeed(), db)
     sc = ScanCenter(worker, db)
     check("页签数量=4", sc.tabs.count() == 4, str(sc.tabs.count()))
-    check("第 4 个页签是自动日报", sc.tabs.tabText(3) == "自动日报")
+    check("第 4 个页签是 AI日报", sc.tabs.tabText(3) == "AI日报")
     check("配置已在界面上回填", sc.feishu_secret.text() == "s3cret")
-    check("时间控件回填 16:05", sc.daily_time.time().toString("HH:mm") == "16:05")
+    check("执行时段回填 16:05", sc._daily_times() == ["16:05"])
     check("推送方式回填为应用机器人", sc.feishu_mode.currentData() == "app")
     check("App ID / 接收方回填",
           sc.feishu_app_id.text() == "cli_cfg" and sc.feishu_receive_id.text() == "oc_cfg")
@@ -505,7 +544,7 @@ try:
     sc.feishu_mode.setCurrentIndex(sc.feishu_mode.findData("app"))
 
     sc.daily_enabled.setChecked(True)
-    sc.daily_time.setTime(QTime(14, 45))
+    sc._set_daily_times(["14:45"])
     sc.daily_weekday.setChecked(True)
     sc.feishu_app_id.setText("cli_new")
     sc.feishu_app_secret.setText("sec_new")
