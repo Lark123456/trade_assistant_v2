@@ -1,23 +1,25 @@
+rem Ö±½ÓÆô¶¯ UI ½çÃæ£¨pythonw ºóÌ¨ÔËĞĞ£¬²»ÏÔÊ¾¿ØÖÆÌ¨´°¿Ú£©
+rem ĞèÒª¿´±¨´í/ÈÕÖ¾Ê±Çë¸ÄÓÃ Æô¶¯.bat£¨´ø¿ØÖÆÌ¨£©
 @echo off
-rem ============================================
-rem  ç›´æ¥å¯åŠ¨ UI ç•Œé¢ï¼ˆpythonw åå°æ‹‰èµ·ï¼Œæ— æ§åˆ¶å°çª—å£ï¼‰
-rem  éœ€è¦çœ‹æŠ¥é”™/æ—¥å¿—æ—¶è¯·æ”¹ç”¨ å¯åŠ¨.batï¼ˆå¸¦æ§åˆ¶å°ï¼‰
-rem ============================================
 setlocal
 cd /d "%~dp0"
 
 set "PYW=%~dp0.venv\Scripts\pythonw.exe"
-if exist "%PYW%" (
-    start "" "%PYW%" "%~dp0main.py"
-    exit /b 0
-)
+if exist "%PYW%" goto use_venv
 
 where pythonw >nul 2>nul
-if not errorlevel 1 (
-    start "" pythonw "%~dp0main.py"
-    exit /b 0
-)
+if not errorlevel 1 goto use_path
 
-echo [æç¤º] æœªæ‰¾åˆ° pythonwï¼Œæ”¹ç”¨å¸¦æ§åˆ¶å°æ–¹å¼å¯åŠ¨ï¼ˆåŒ å¯åŠ¨.batï¼‰
+echo [ÌáÊ¾] Î´ÕÒµ½ pythonw£¬¸ÄÓÃ´ø¿ØÖÆÌ¨·½Ê½Æô¶¯
 python main.py
+goto end
+
+:use_venv
+start "" "%PYW%" "%~dp0main.py"
+goto end
+
+:use_path
+start "" pythonw "%~dp0main.py"
+
+:end
 endlocal

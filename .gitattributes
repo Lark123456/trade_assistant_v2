@@ -1,0 +1,3 @@
+# Windows 批处理必须是 CRLF，否则 cmd 无法解析 if/goto 等语句，
+# 表现为双击后毫无反应（本仓库曾因 LF 换行导致 启动UI.bat 静默失效）
+*.bat text eol=crlf
