@@ -10,8 +10,8 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QComboBox, QDateEdit, QDialog, QHBoxLayout,
                              QHeaderView, QLabel, QLineEdit, QMessageBox,
                              QPlainTextEdit, QPushButton, QSplitter,
-                             QTableWidget, QTableWidgetItem, QVBoxLayout,
-                             QWidget)
+                             QTableWidget, QTableWidgetItem, QTabWidget,
+                             QVBoxLayout, QWidget)
 
 log = logging.getLogger("data_center")
 
@@ -106,7 +106,9 @@ class BoardSyncThread(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
-class DataCenterTab(QWidget):
+class BoardTab(QWidget):
+    """数据中心 →「板块、概念」子页：板块列表、成分股、东财同步。"""
+
     def __init__(self, db, parent=None):
         super().__init__(parent)
         self.db = db
@@ -148,11 +150,6 @@ class DataCenterTab(QWidget):
         self.sync_btn = QPushButton("同步东财板块")
         self.sync_btn.clicked.connect(self._start_sync)
         bar.addWidget(self.sync_btn)
-
-        self.ai_ctx_btn = QPushButton("AI 上下文预览")
-        self.ai_ctx_btn.setToolTip("查看日报 AI 点评时实际发送给模型的本地上下文")
-        self.ai_ctx_btn.clicked.connect(self._preview_ai_context)
-        bar.addWidget(self.ai_ctx_btn)
         root.addLayout(bar)
 
         self.summary_label = QLabel("")
@@ -339,6 +336,38 @@ class DataCenterTab(QWidget):
         self.sync_btn.setEnabled(True)
         self.sync_btn.setText("同步东财板块")
         self._thread = None
+
+
+class DataCenterTab(QWidget):
+    """数据中心：容器页，用子页签分类管理各类数据。
+
+    当前只有一个子页「板块、概念」；后续新增数据类别时直接 addTab 即可，
+    不必再往主窗口塞新的顶级页签。
+    """
+
+    def __init__(self, db, parent=None):
+        super().__init__(parent)
+        self.db = db
+
+        root = QVBoxLayout(self)
+
+        # 顶部公共工具条：跨子页通用的入口（目前是 AI 上下文预览）
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        self.ai_ctx_btn = QPushButton("AI 上下文预览")
+        self.ai_ctx_btn.setToolTip("查看日报 AI 点评时实际发送给模型的本地上下文")
+        self.ai_ctx_btn.clicked.connect(self._preview_ai_context)
+        bar.addWidget(self.ai_ctx_btn)
+        root.addLayout(bar)
+
+        self.tabs = QTabWidget()
+        self.board_tab = BoardTab(db, self)
+        self.tabs.addTab(self.board_tab, "板块、概念")
+        root.addWidget(self.tabs, 1)
+
+    def is_syncing(self):
+        """主窗口关闭前用它判断是否有板块同步在跑。"""
+        return self.board_tab.is_syncing()
 
     def _preview_ai_context(self):
         AIContextDialog(self.db, self).exec_()
